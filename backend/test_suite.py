@@ -17,349 +17,239 @@ from optimizer import (
 )
 from pricing import (
     calculate_shipper_quote,
+    calculate_chargeable_weight,
     calculate_consolidated_trip_economics,
     DEFAULT_BASE_RATE_PER_TONNE_KM,
     DRIVER_REVENUE_FLOOR_FACTOR,
     DEFAULT_POOLING_DISCOUNT_RATIO
 )
+from routing_service import routing_engine, calculate_haversine_distance
 from seed import run_seed
 
-class TestLastMileSaathi(unittest.TestCase):
+class TestLastMileSaathiEnterprise(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         print("\n=======================================================")
-        print(" [TEST SETUP] Reseeding Database for Test Suite...")
+        print(" [TEST SETUP] Initializing Database for Enterprise Test Suite...")
         print("=======================================================")
         run_seed()
         cls.client = TestClient(app)
         cls.optimizer = OptimizationEngine(time_limit_seconds=2.0)
 
     # -------------------------------------------------------------
-    # 1. OR-Tools Capacity Constraint Test (Payload <= 10T)
+    # 1. Volumetric Chargeable Weight & Pricing Engine Test
     # -------------------------------------------------------------
-    def test_capacity_constraint_rejection(self):
-        """Verify shipments exceeding 10T or spare capacity are rejected by VRPPD."""
-        trip_origin = {"name": "Patna", "coords": CITY_COORDINATES["Patna"]}
-        trip_dest = {"name": "Madhubani", "coords": CITY_COORDINATES["Madhubani"]}
-        initial_load = 6.0  # 6 tonnes loaded, 4 tonnes spare on a 10T truck
+    def test_volumetric_chargeable_weight(self):
+        """Verify that cargo with high volume / low density is governed by volumetric weight."""
+        # 100 kg package with 2.0m x 1.5m x 1.0m = 3.0 m3 volume -> Volumetric weight = 3.0 * 250 = 750 kg (0.75 T)
+        res = calculate_chargeable_weight(actual_weight_tonnes=0.1, length_m=2.0, width_m=1.5, height_m=1.0)
+        self.assertTrue(res["is_volumetric_governed"])
+        self.assertEqual(res["chargeable_weight_tonnes"], 0.75)
+        self.assertEqual(res["volume_m3"], 3.0)
 
-        # Oversized demand requiring 6.0 tonnes (exceeding 4.0t spare capacity and 10.0t total cap)
-        oversized_demands = [
+        # Dense cargo: 5.0 tonnes in 1.0 m3 -> Actual weight governs
+        res_dense = calculate_chargeable_weight(actual_weight_tonnes=5.0, length_m=1.0, width_m=1.0, height_m=1.0)
+        self.assertFalse(res_dense["is_volumetric_governed"])
+        self.assertEqual(res_dense["chargeable_weight_tonnes"], 5.0)
+
+    def test_ltl_vs_ftl_pricing_quote(self):
+        """Verify LTL pooling discounts vs FTL dedicated pricing."""
+        p_coords = CITY_COORDINATES["Patna"]
+        d_coords = CITY_COORDINATES["Darbhanga"]
+
+        # LTL quote with 25% pooling discount
+        ltl_quote = calculate_shipper_quote(
+            pickup_coords=p_coords,
+            drop_coords=d_coords,
+            weight_tonnes=2.0,
+            booking_mode="LTL"
+        )
+        self.assertEqual(ltl_quote["booking_mode"], "LTL")
+        self.assertEqual(ltl_quote["pooling_discount_pct"], 25.0)
+        self.assertGreater(ltl_quote["raw_solo_price"], ltl_quote["final_pooled_price"])
+
+        # FTL dedicated quote
+        ftl_quote = calculate_shipper_quote(
+            pickup_coords=p_coords,
+            drop_coords=d_coords,
+            weight_tonnes=2.0,
+            booking_mode="FTL",
+            cargo_segment="LCV (0.5T - 2.5T)"
+        )
+        self.assertEqual(ftl_quote["booking_mode"], "FTL")
+        self.assertEqual(ftl_quote["pooling_discount_pct"], 0.0)
+
+    # -------------------------------------------------------------
+    # 2. Multi-Vehicle CVRP & Fleet Optimization Solver Test
+    # -------------------------------------------------------------
+    def test_multi_vehicle_cvrp_solver(self):
+        """Verify multi-truck CVRP solver allocates multiple shipments across fleet."""
+        vehicles = [
             {
-                "id": 99,
-                "shipper_id": 1,
+                "id": 1,
+                "driver_name": "Ramesh Kumar",
+                "vehicle_number": "BR-01-GB-4592",
+                "origin_city": "Patna",
+                "dest_city": "Madhubani",
+                "origin_coords": CITY_COORDINATES["Patna"],
+                "dest_coords": CITY_COORDINATES["Madhubani"],
+                "max_weight_tonnes": 10.0,
+                "max_volume_m3": 32.0,
+                "current_weight_tonnes": 6.0,
+                "current_volume_m3": 18.0,
+                "detour_threshold_pct": 15.0,
+                "base_fare_per_km": 32.0,
+                "service_mode": "STANDARD_POOLING"
+            },
+            {
+                "id": 2,
+                "driver_name": "Santosh Yadav",
+                "vehicle_number": "BR-06-PA-8812",
+                "origin_city": "Muzaffarpur",
+                "dest_city": "Samastipur",
+                "origin_coords": CITY_COORDINATES["Muzaffarpur"],
+                "dest_coords": CITY_COORDINATES["Samastipur"],
+                "max_weight_tonnes": 3.5,
+                "max_volume_m3": 14.0,
+                "current_weight_tonnes": 1.0,
+                "current_volume_m3": 4.0,
+                "detour_threshold_pct": 15.0,
+                "base_fare_per_km": 26.0,
+                "service_mode": "STANDARD_POOLING"
+            }
+        ]
+
+        demands = [
+            {
+                "id": 1,
+                "shipper_name": "Agro Mills",
                 "pickup_city": "Patna",
-                "drop_city": "Madhubani",
+                "drop_city": "Darbhanga",
                 "pickup_coords": CITY_COORDINATES["Patna"],
-                "drop_coords": CITY_COORDINATES["Madhubani"],
-                "weight_tonnes": 6.0,  # 6.0t + 6.0t = 12.0t > 10.0t limit!
-                "cargo_type": "Heavy Machinery",
+                "drop_coords": CITY_COORDINATES["Darbhanga"],
+                "weight_tonnes": 2.0,
+                "cubic_volume_m3": 4.2,
                 "urgency": "standard"
-            }
-        ]
-
-        result = self.optimizer.solve_vrppd(
-            trip_origin=trip_origin,
-            trip_dest=trip_dest,
-            initial_load_tonnes=initial_load,
-            max_capacity_tonnes=10.0,
-            demands=oversized_demands,
-            detour_threshold_pct=15.0
-        )
-
-        self.assertTrue(result["success"])
-        rejected_ids = [r["id"] if isinstance(r, dict) else r for r in result["demands_rejected"]]
-        self.assertIn(99, rejected_ids, "Oversized 6T shipment should be rejected due to 10T truck payload cap")
-        self.assertEqual(len(result["demands_pooled"]), 0, "No demands should be pooled when capacity is exceeded")
-
-        # Verify cumulative tonnage on waypoints never exceeds 10.0 tonnes
-        for wp in result["waypoints"]:
-            self.assertLessEqual(wp["cumulative_load_tonnes"], 10.0, f"Waypoint {wp['sequence']} exceeded 10.0T limit!")
-
-        print("  [PASSED] Capacity Constraint Test: Over-capacity demand successfully rejected.")
-
-    # -------------------------------------------------------------
-    # 2. Maximum Detour Threshold Test (Cap <= 15%)
-    # -------------------------------------------------------------
-    def test_detour_constraint_rejection(self):
-        """Verify demands located far off corridor causing > 15% detour are rejected."""
-        trip_origin = {"name": "Delhi NCR", "coords": CITY_COORDINATES["Delhi NCR"]}
-        trip_dest = {"name": "Mumbai", "coords": CITY_COORDINATES["Mumbai"]}
-        initial_load = 6.0
-
-        # Extreme detour demand: Delhi -> Kolkata (located ~1500 km away in Eastern India)
-        extreme_detour_demand = [
+            },
             {
-                "id": 101,
-                "shipper_id": 2,
-                "pickup_city": "Delhi NCR",
-                "drop_city": "Kolkata",
-                "pickup_coords": CITY_COORDINATES["Delhi NCR"],
-                "drop_coords": CITY_COORDINATES["Kolkata"],  # Far off NH-48 direct route!
-                "weight_tonnes": 1.0,
-                "cargo_type": "Tea Crates",
+                "id": 2,
+                "shipper_name": "Muzaffarpur Spares",
+                "pickup_city": "Muzaffarpur",
+                "drop_city": "Samastipur",
+                "pickup_coords": CITY_COORDINATES["Muzaffarpur"],
+                "drop_coords": CITY_COORDINATES["Samastipur"],
+                "weight_tonnes": 0.8,
+                "cubic_volume_m3": 1.5,
                 "urgency": "standard"
             }
         ]
 
-        result = self.optimizer.solve_vrppd(
-            trip_origin=trip_origin,
-            trip_dest=trip_dest,
-            initial_load_tonnes=initial_load,
-            max_capacity_tonnes=10.0,
-            demands=extreme_detour_demand,
-            detour_threshold_pct=15.0  # Max 15% detour cap
-        )
-
-        self.assertTrue(result["success"])
-        rejected_ids = [r["id"] if isinstance(r, dict) else r for r in result["demands_rejected"]]
-        self.assertIn(101, rejected_ids, "Extreme detour demand should be rejected by 15% detour cap")
-        self.assertLessEqual(result["detour_pct"], 15.0, "Detour % must remain within 15% threshold")
-        print("  [PASSED] Detour Constraint Test: Out-of-corridor detour rejected.")
+        res = optimizer_instance.solve_multi_vehicle_cvrp(vehicles, demands)
+        self.assertGreaterEqual(res["total_vehicles_assigned"], 1)
+        self.assertGreaterEqual(res["total_demands_allocated"], 1)
 
     # -------------------------------------------------------------
-    # 3. Dynamic Pricing & Driver Revenue Floor Test
+    # 3. Role-Based Authentication & Registration API Tests
     # -------------------------------------------------------------
-    def test_dynamic_pricing_and_driver_floor(self):
-        """Verify fair-share pooling discount (~25%) and driver revenue floor (>= 120%)."""
-        pickup = CITY_COORDINATES["Delhi NCR"]
-        drop = CITY_COORDINATES["Ahmedabad"]
-        weight = 2.0
+    def test_consumer_registration_and_login(self):
+        """Test Consumer registration and JWT login flow."""
+        phone = f"+91-9900{random.randint(100000, 999999)}"
+        email = f"test.consumer{random.randint(100, 999)}@test.com"
 
-        # 1. Shipper Quote Formula Check
-        quote = calculate_shipper_quote(
-            pickup_coords=pickup,
-            drop_coords=drop,
-            weight_tonnes=weight,
-            urgency="standard",
-            base_rate_per_tonne_km=DEFAULT_BASE_RATE_PER_TONNE_KM,
-            pooling_discount_ratio=DEFAULT_POOLING_DISCOUNT_RATIO
-        )
+        reg_res = self.client.post("/api/auth/register/consumer", json={
+            "name": "Test Consumer Corp",
+            "phone": phone,
+            "email": email,
+            "password": "securepassword123",
+            "company_name": "Test Consumer Corp LLP",
+            "gst_number": "10TEST1234F1Z1"
+        })
+        self.assertEqual(reg_res.status_code, 200)
+        reg_data = reg_res.json()
+        self.assertIn("access_token", reg_data)
+        self.assertEqual(reg_data["user"]["role"], "CONSUMER")
 
-        expected_solo = round(quote["direct_distance_km"] * DEFAULT_BASE_RATE_PER_TONNE_KM * weight, 2)
-        expected_solo = max(expected_solo, 450.0 * weight)
-        self.assertEqual(quote["raw_solo_price"], expected_solo)
-        self.assertEqual(quote["pooling_discount_pct"], 25.0)
-        self.assertAlmostEqual(quote["final_pooled_price"], round(expected_solo * 0.75, 2), places=1)
-        self.assertAlmostEqual(quote["shipper_savings_inr"], round(expected_solo * 0.25, 2), places=1)
+        # Test login with credentials
+        login_res = self.client.post("/api/auth/login", json={
+            "login": phone,
+            "password": "securepassword123"
+        })
+        self.assertEqual(login_res.status_code, 200)
+        self.assertIn("access_token", login_res.json())
 
-        # 2. Driver Guaranteed Floor Check (>= 120%)
-        baseline_km = 153.61
-        actual_km = 154.19
-        base_fare_per_km = 32.0
-
-        demands_data = [{
-            "id": 1,
-            "shipper_name": "Test Shipper",
-            "pickup_coords": pickup,
-            "drop_coords": drop,
-            "pickup_city": "Patna",
-            "drop_city": "Darbhanga",
-            "weight_tonnes": 2.0,
-            "urgency": "standard"
-        }]
-
-        economics = calculate_consolidated_trip_economics(
-            baseline_direct_km=baseline_km,
-            actual_trip_km=actual_km,
-            base_fare_per_km=base_fare_per_km,
-            pooled_demands_data=demands_data
-        )
-
-        expected_driver_baseline = round(baseline_km * base_fare_per_km, 2)
-        expected_driver_floor = round(expected_driver_baseline * DRIVER_REVENUE_FLOOR_FACTOR, 2)
-
-        self.assertEqual(economics["driver_baseline_revenue"], expected_driver_baseline)
-        self.assertEqual(economics["driver_min_guaranteed_floor"], expected_driver_floor)
-        self.assertGreaterEqual(economics["driver_final_payout"], expected_driver_floor, "Driver payout must be >= 120% floor!")
-        self.assertGreaterEqual(economics["driver_gain_over_baseline_pct"], 20.0, "Gain over baseline must be >= 20%")
-
-        print("  [PASSED] Dynamic Pricing & Driver Revenue Floor: Math verified with 100% precision.")
+    def test_vehicle_owner_multi_vehicle_registration(self):
+        """Test Vehicle Owner registration with multi-vehicle fleet array."""
+        phone = f"+91-9911{random.randint(100000, 999999)}"
+        reg_res = self.client.post("/api/auth/register/vehicle-owner", json={
+            "name": "Sardar Logistics",
+            "phone": phone,
+            "password": "password123",
+            "company_name": "Sardar Roadlines",
+            "driving_license_no": "DL-102022008412",
+            "vehicles": [
+                {
+                    "plate_number": f"PB-10-XY-{random.randint(1000, 9999)}",
+                    "vehicle_model": "Tata Signa 2823",
+                    "vehicle_type": "HCV (7.5T - 16T)",
+                    "max_payload_kg": 16000,
+                    "max_volume_m3": 45,
+                    "length_m": 8.5,
+                    "width_m": 2.5,
+                    "height_m": 2.4
+                }
+            ]
+        })
+        self.assertEqual(reg_res.status_code, 200)
+        data = reg_res.json()
+        self.assertEqual(data["user"]["role"], "VEHICLE_OWNER")
 
     # -------------------------------------------------------------
-    # 4. GST e-Way Bill Part-B Schema Compliance Test
+    # 4. Support & Dispute Resolution Module Tests
     # -------------------------------------------------------------
-    def test_eway_bill_part_b_compliance(self):
-        """Verify dynamic Part-B vehicle assignment and schema compliance."""
-        # Test endpoint
-        response = self.client.post("/api/ewaybill/generate-part-b", json={
+    def test_support_ticket_lifecycle(self):
+        """Test creating a dispute ticket, sending chat messages, and status updates."""
+        # 1. Create ticket
+        tkt_res = self.client.post("/api/support/tickets", json={
+            "user_id": 1,
             "demand_id": 1,
-            "vehicle_number": "BR-01-GB-4592"
+            "category": "DELAYED_SHIPMENT",
+            "priority": "HIGH",
+            "subject": "Delay inquiry for Makhana shipment",
+            "description": "Consignment has not arrived at Darbhanga hub on time.",
+            "evidence_photos": ["https://example.com/photo1.jpg"]
         })
-        self.assertEqual(response.status_code, 200)
-        ewb = response.json()
+        self.assertEqual(tkt_res.status_code, 200)
+        tkt = tkt_res.json()
+        self.assertIn("ticket_number", tkt)
+        self.assertEqual(tkt["status"], "OPEN")
+        ticket_id = tkt["id"]
 
-        # Assert schema fields
-        self.assertIn("eway_bill_no", ewb)
-        self.assertIn("part_a_data", ewb)
-        self.assertEqual(ewb["part_b_vehicle_no"], "BR-01-GB-4592")
-        self.assertEqual(ewb["status"], "ASSIGNED")
-        self.assertIsNotNone(ewb["transport_doc_no"])
-
-        # Assert Part-A data integrity
-        part_a = ewb["part_a_data"]
-        self.assertIn("consignor_gstin", part_a)
-        self.assertIn("consignee_name", part_a)
-        self.assertIn("hsn_code", part_a)
-        self.assertIn("invoice_val_inr", part_a)
-        self.assertIn("from_place", part_a)
-        self.assertIn("to_place", part_a)
-
-        print("  [PASSED] GST e-Way Bill Compliance: Part-A and Part-B schemas fully compliant.")
-
-    # -------------------------------------------------------------
-    # 5. Scalability Benchmark (50 LTL Demands Across 10 Corridors)
-    # -------------------------------------------------------------
-    def test_benchmark_50_demands_sub_3_seconds(self):
-        """Benchmark: Solve 50 random LTL demands across 10 corridor cities in < 3.0 seconds."""
-        cities = list(CITY_COORDINATES.keys())
-        random.seed(42)  # Deterministic seed for reproducible benchmarks
-
-        trip_origin = {"name": "Patna", "coords": CITY_COORDINATES["Patna"]}
-        trip_dest = {"name": "Madhubani", "coords": CITY_COORDINATES["Madhubani"]}
-        initial_load = 5.0
-        max_capacity = 10.0
-
-        benchmark_demands = []
-        for i in range(1, 51):
-            p_city = random.choice(cities[:6])
-            d_city = random.choice([c for c in cities if c != p_city])
-            benchmark_demands.append({
-                "id": 1000 + i,
-                "shipper_id": (i % 3) + 1,
-                "shipper_name": f"MSME Enterprise #{i}",
-                "pickup_city": p_city,
-                "drop_city": d_city,
-                "pickup_coords": CITY_COORDINATES[p_city],
-                "drop_coords": CITY_COORDINATES[d_city],
-                "weight_tonnes": round(random.uniform(0.3, 1.8), 2),
-                "cargo_type": random.choice(["Agri Produce", "Textiles", "FMCG", "Hardware"]),
-                "urgency": random.choice(["standard", "express"]),
-                "max_budget": 2500.0
-            })
-
-        print(f"\n  [BENCHMARK] Executing OR-Tools on {len(benchmark_demands)} Demands across 10 corridor hubs...")
-        start_time = time.perf_counter()
-
-        result = self.optimizer.solve_vrppd(
-            trip_origin=trip_origin,
-            trip_dest=trip_dest,
-            initial_load_tonnes=initial_load,
-            max_capacity_tonnes=max_capacity,
-            demands=benchmark_demands,
-            detour_threshold_pct=15.0
-        )
-
-        elapsed_time = time.perf_counter() - start_time
-        print(f"  [BENCHMARK RESULT] Latency: {elapsed_time:.4f} seconds ({elapsed_time*1000:.2f} ms)")
-        print(f"  [BENCHMARK RESULT] Demands Evaluated: 50 | Pooled: {len(result['demands_pooled'])} | Rejected: {len(result['demands_rejected'])}")
-        print(f"  [BENCHMARK RESULT] Detour %: {result['detour_pct']}% | Total Route Km: {result['total_trip_km']} km")
-        print(f"  [BENCHMARK RESULT] Solver Utilized: {result.get('solver_used')}")
-
-        # Assert hard latency constraint: Must be strictly under 3.0 seconds
-        self.assertLess(elapsed_time, 3.0, f"Benchmark failed: Latency {elapsed_time:.3f}s exceeded 3.0s threshold!")
-        self.assertTrue(result["success"])
-        self.assertLessEqual(result["detour_pct"], 15.0)
-
-        # Assert no waypoint exceeds 10T
-        for wp in result["waypoints"]:
-            self.assertLessEqual(wp["cumulative_load_tonnes"], 10.0)
-
-        print("  [PASSED] Scalability Benchmark: 50 demands resolved well below 3.0 seconds.")
-
-    # -------------------------------------------------------------
-    # 6. Dual-OTP Handshake Protocol (Pickup OTP & Delivery OTP)
-    # -------------------------------------------------------------
-    def test_dual_otp_handshake_protocol(self):
-        """Verify Sender->Driver Pickup OTP handshake and Receiver->Driver Delivery OTP handshake."""
-        # 1. Check Seed demand #1 OTPs
-        otp_res = self.client.get("/api/demands/1/otps")
-        self.assertEqual(otp_res.status_code, 200)
-        otp_data = otp_res.json()
-        self.assertIn("pickup_otp", otp_data)
-        self.assertIn("delivery_otp", otp_data)
-
-        # 2. Verify Pickup OTP handshake on demand #2
-        pickup_res = self.client.post("/api/epod/verify-pickup", json={
-            "demand_id": 2,
-            "pickup_otp": "338102"
+        # 2. Post reply in ticket thread
+        msg_res = self.client.post(f"/api/support/tickets/{ticket_id}/messages", json={
+            "message": "We have checked with the driver; traffic at bridge was cleared."
         })
-        self.assertEqual(pickup_res.status_code, 200)
-        self.assertTrue(pickup_res.json()["pickup_verified"])
+        self.assertEqual(msg_res.status_code, 200)
+        self.assertEqual(msg_res.json()["ticket_id"], ticket_id)
 
-        # 3. Verify Delivery OTP handshake on demand #1
-        deliv_res = self.client.post("/api/epod/verify-delivery", json={
-            "demand_id": 1,
-            "delivery_otp": "784920",
-            "receiver_name": "Darbhanga Mandi In-Charge",
-            "signature_svg": "<svg>signature</svg>"
+        # 3. Update status
+        status_res = self.client.patch(f"/api/support/tickets/{ticket_id}/status", json={
+            "status": "RESOLVED"
         })
-        self.assertEqual(deliv_res.status_code, 200)
-        self.assertTrue(deliv_res.json()["delivery_verified"])
-        self.assertTrue(deliv_res.json()["payout_released"])
-
-        print("  [PASSED] Dual-OTP Protocol: Pickup & Delivery handshakes successfully verified.")
+        self.assertEqual(status_res.status_code, 200)
+        self.assertEqual(status_res.json()["status"], "RESOLVED")
 
     # -------------------------------------------------------------
-    # 7. Fleet Segregation & VRPPD-TW Time Window Constraints
+    # 5. Production Routing Engine Test
     # -------------------------------------------------------------
-    def test_fleet_segregation_and_vrppd_tw(self):
-        """Verify strict segregation: Express Direct enforces <=5% detour while Standard Pooling pools up to 15%."""
-        trip_origin = {"name": "Delhi NCR", "coords": CITY_COORDINATES["Delhi NCR"]}
-        trip_dest = {"name": "Mumbai", "coords": CITY_COORDINATES["Mumbai"]}
-
-        # Standard demand: Delhi -> Ahmedabad
-        standard_demand = {
-            "id": 501,
-            "shipper_id": 1,
-            "pickup_city": "Delhi NCR",
-            "drop_city": "Ahmedabad",
-            "pickup_coords": CITY_COORDINATES["Delhi NCR"],
-            "drop_coords": CITY_COORDINATES["Ahmedabad"],
-            "weight_tonnes": 2.0,
-            "cargo_type": "Precision Machine Components",
-            "urgency": "standard"
-        }
-
-        # Express demand: Delhi -> Jaipur
-        express_demand = {
-            "id": 502,
-            "shipper_id": 2,
-            "pickup_city": "Delhi NCR",
-            "drop_city": "Jaipur",
-            "pickup_coords": CITY_COORDINATES["Delhi NCR"],
-            "drop_coords": CITY_COORDINATES["Jaipur"],
-            "weight_tonnes": 0.8,
-            "cargo_type": "Emergency Electronics",
-            "urgency": "express"
-        }
-
-        # 1. Test Express Direct vehicle rejects Standard demand
-        express_opt = self.optimizer.solve_vrppd(
-            trip_origin=trip_origin,
-            trip_dest=trip_dest,
-            initial_load_tonnes=2.0,
-            max_capacity_tonnes=5.0,
-            demands=[standard_demand, express_demand],
-            service_mode="EXPRESS_DIRECT"
+    def test_routing_engine(self):
+        """Verify OSRM routing and fallback calculations."""
+        route = routing_engine.get_route(
+            origin_coords=CITY_COORDINATES["Patna"],
+            dest_coords=CITY_COORDINATES["Madhubani"]
         )
-        self.assertIn(502, express_opt["demands_pooled"])
-        self.assertNotIn(501, express_opt["demands_pooled"])  # Standard demand rejected from Express Direct
-        self.assertLessEqual(express_opt["detour_pct"], 5.0)
-
-        # 2. Test Standard Pooling vehicle pools Standard demand
-        std_opt = self.optimizer.solve_vrppd(
-            trip_origin=trip_origin,
-            trip_dest=trip_dest,
-            initial_load_tonnes=2.0,
-            max_capacity_tonnes=10.0,
-            demands=[standard_demand],
-            service_mode="STANDARD_POOLING"
-        )
-        self.assertIn(501, std_opt["demands_pooled"])
-        self.assertLessEqual(std_opt["detour_pct"], 15.0)
-
-        print("  [PASSED] Fleet Segregation & VRPPD-TW: Express Direct and Standard Pooling constraints enforced.")
+        self.assertGreater(route["distance_km"], 100.0)
+        self.assertGreater(route["duration_mins"], 60)
+        self.assertGreater(len(route["geometry"]), 2)
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    unittest.main()

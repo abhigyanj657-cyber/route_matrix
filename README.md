@@ -1,87 +1,109 @@
-# LastMileSaathi (Route Matrix) — Pan-India Enterprise Edition
-### AI-Optimized Freight Consolidation & National Freight Corridors (Golden Quadrilateral)
+# LastMileSaathi (Route Matrix) — Enterprise Logistics Operating System
+### AI Multi-Vehicle CVRP, Real-Time Telemetry, 3D Bin-Packing & Dual-OTP Logistics Network
 
-LastMileSaathi is a full-stack, AI-powered operations research freight consolidation platform tailored for primary high-volume national freight corridors across India:
-- **Delhi NCR ➔ Mumbai (via Jaipur & Ahmedabad on NH-48)**
-- **Mumbai ➔ Bengaluru (via Pune on NH-48)**
-- **Bengaluru ➔ Chennai (via Hosur on National Expressways)**
-- **Kolkata ➔ Delhi NCR (via Varanasi, Kanpur & Lucknow on NH-19)**
-- **Hyderabad ➔ Bengaluru (on NH-44)**
-- **Ahmedabad ➔ Pune / Surat**
+LastMileSaathi is a production-ready, full-stack logistics operating system featuring role-isolated experiences for **Consumers** and **Vehicle Owners (Fleet Providers)**, multi-vehicle fleet routing (CVRP), volumetric cargo bin-packing, production road-network routing (OSRM) with live WebSocket telemetry, dual-OTP electronic proof of delivery (e-POD), and an integrated customer complaints & dispute resolution engine.
 
 ---
 
-## 1. System Architecture Diagram
+## 1. Enterprise Architecture Overview
 
 ```mermaid
 graph TD
-    subgraph "Customer & Transporter Portals"
-        S1["Customer Dashboard<br/>(Fleet Segregation, SLA Choice, Non-Contraband & OTP 1)"]
-        D1["Driver Dashboard<br/>(Turn-by-Turn Navigation Map, Stop Payouts & OTP 1/2 Handshake)"]
+    subgraph Frontend [React 18 + TypeScript + TailwindCSS + Leaflet]
+        AuthModal[Auth & Registration Modal<br/>Consumer & Multi-Truck Vehicle Owner]
+        i18nEngine[i18n Locale Engine<br/>en / hi / es JSON Dictionaries]
+        ConsumerUI[Consumer Dashboard<br/>Active Consignments, Live Map, e-POD, LTL/FTL Booking]
+        ProviderUI[Vehicle Owner Dashboard<br/>Fleet Management, Manifest, Volumetric Gauges, Payouts]
+        SupportUI[Customer Complaints & Dispute Desk<br/>Tickets, Evidence Photos & Live Chat Thread]
+        LeafletMap[Interactive Route Map<br/>OSRM Road Polylines, Geofences, Live Telemetry Snapping]
     end
 
-    subgraph "Frontend: Vite + React 18 + Leaflet + Zustand"
-        UI1["Dispatcher Hub<br/>(National Route Matrix, Orders Queue & GPS Modal)"]
-        UI2["Customer Dashboard<br/>(Express Direct vs Standard Pooling Segregation)"]
-        UI3["Driver Dashboard<br/>(Service Badges, Interactive Map & e-POD Hub)"]
-        I18N["Language Store<br/>(100% Pure English Mode + 22 Indian Languages)"]
+    subgraph Backend [FastAPI + SQLAlchemy + Google OR-Tools + WebSockets]
+        AuthAPI[Auth & JWT Controller<br/>/api/auth/*]
+        FleetCVRP[Multi-Vehicle CVRP Engine<br/>Heterogeneous Fleets, 3D Bin-Packing, Time Windows]
+        RoutingSvc[OSRM Road Routing Engine<br/>Road Polylines, Highway Matrices & Fallback]
+        TelemetryWS[Live Telemetry WebSockets & SSE<br/>/ws/telemetry, /api/telemetry/*]
+        PricingEngine[Smart Pricing Engine<br/>LTL Volumetric Chargeable Weight vs FTL Dedicated]
+        SupportAPI[Support & Complaints Engine<br/>/api/support/*]
+        EPODAPI[Dual-OTP Handshake & e-POD<br/>Pickup & Delivery Verification]
     end
 
-    subgraph "Backend API Gateway: FastAPI"
-        API["REST API Endpoints (/api)"]
-    end
-
-    subgraph "AI & Operations Research Engines"
-        OR["Google OR-Tools VRPPD-TW Solver<br/>(Fleet Segregation, Time Windows, Payload ≤ 10T)"]
-        GREEDY["Greedy Route-Insert Heuristic<br/>(Sub-Second Fallback)"]
-        PRICE["Dynamic Fair-Share Pricing<br/>(≥ 120% Driver Floor Guarantee)"]
-    end
-
-    subgraph "Dual-OTP & Digital Compliance Layer"
-        DB[("SQLite Database<br/>National Hubs & Rosters")]
-        EWB["GST E-Way Bill Part-B<br/>(Form GST EWB-01)"]
-        OTP1["OTP 1: Pickup Handshake<br/>(Sender ➔ Driver Cargo Loading)"]
-        OTP2["OTP 2: Delivery Handshake<br/>(Receiver ➔ Driver + Sign-on-Glass)"]
-    end
-
-    S1 --> UI2
-    D1 --> UI3
-    I18N --> UI1 & UI2 & UI3
-    UI1 & UI2 & UI3 --> API
-    API --> OR
-    OR -. Timeout / Fallback .-> GREEDY
-    API --> PRICE
-    API --> DB
-    API --> EWB
-    API --> OTP1 & OTP2
+    AuthModal --> AuthAPI
+    ConsumerUI --> PricingEngine
+    ConsumerUI --> EPODAPI
+    ProviderUI --> FleetCVRP
+    ProviderUI --> EPODAPI
+    LeafletMap --> RoutingSvc
+    LeafletMap --> TelemetryWS
+    SupportUI --> SupportAPI
 ```
 
 ---
 
-## 2. High-Volume National Freight Corridors
+## 2. Key Modules & Architectural Enhancements
 
-### 1. 🛣️ Primary Default Demo Trip & Multi-Stop Consolidation
-- **Active Trip**: 10-Tonne MCV (`DL-01-GB-4592`) running **Delhi NCR ➔ Mumbai** with 6.0T baseline load (4.0T spare capacity).
-- **Consignment X**: **Delhi NCR ➔ Ahmedabad** (2.0 Tonnes - Precision Machine Components & Auto Spares).
-- **Consignment Y**: **Ahmedabad ➔ Mumbai** (1.5 Tonnes - Premium Denim & Organic Cotton Textiles).
-- **Live Driver GPS**: Near Jaipur / Ajmer on NH-48 (`26.9124° N, 75.7873° E`).
-- **Additional Active Corridors**:
-  - **Bengaluru ➔ Hyderabad**: Electronic Components & High-Density Cloud Servers (3.0 Tonnes).
-  - **Kolkata ➔ Varanasi**: Industrial Jute Goods & FMCG Packets (2.5 Tonnes).
-  - **Mumbai ➔ Pune**: Automotive Transmission Assemblies (1.2 Tonnes, Express).
-  - **Bengaluru ➔ Chennai**: Precision Aerospace & Defense Tooling (2.0 Tonnes, Express).
+### 1. 🌐 Robust Internationalization (i18n) Engine
+- **Centralized JSON Locales**: Full dictionary coverage located in `frontend/src/locales/en.json`, `hi.json`, and `es.json`.
+- **Dynamic Helper & Formatting**: `translate(key, params)` with dot-notation resolution, dynamic interpolation, and unit formatters (`formatCurrency`, `formatWeight`, `formatVolume`, `formatDistance`).
+- **Locale Persistence**: User choice persisted in `localStorage` with graceful fallback to `en`.
+
+### 2. 📡 Real-Time Telemetry & Production Routing Layer
+- **OSRM Road Network Routing**: Integrated OSRM public API with caching and spherical Great-Circle Haversine fallback with highway curvature factors ($1.15\times$).
+- **Live WebSockets / SSE**: Dual transport support (`/ws/telemetry` and `/api/telemetry/stream/{trip_id}`) broadcasting live vehicle coordinates (`lat`, `lng`, `bearing`, `speed_kmh`, `odometer_km`, `geofence_status`).
+- **Interactive Leaflet Map**: Renders true road polylines, animated truck marker with directional bearing rotation and speed badge, plus glowing geofences around pickup/delivery hubs.
+
+### 3. 🚛 Multi-Vehicle Fleet Optimization Engine (CVRP / Bin-Packing)
+- **Heterogeneous Multi-Truck CVRP**: Solves Capacitated Vehicle Routing Problems with Time Windows (CVRP-TW) across multiple trucks simultaneously using Google OR-Tools.
+- **Volumetric 3D Bin-Packing**: Enforces simultaneous weight capacity ($\le W_{max}$) and volumetric capacity ($\le V_{max}$ in $m^3$) dimensions, with 3D package dimensional pre-checks ($L \times W \times H$).
+- **Multi-Truck Batching**: Optimally assigns and schedules unallocated shipments across available fleet units to minimize deadhead distance and maximize backhaul load factors.
+
+### 4. 🔐 Role-Based Authentication & Specialized Registration
+- **Secure JWT Auth**: PBKDF2 password hashing with HS256 JWT tokens and role guards.
+- **Two Primary Roles**:
+  1. `CONSUMER`: Company name, GSTIN, default pickup and billing addresses.
+  2. `VEHICLE_OWNER`: Driving license, business tax ID, and a multi-vehicle registration array (license plate, vehicle type, max payload weight, volumetric capacity, dimensions $L \times W \times H$, and document uploads).
+
+### 5. 📦 Smart Booking & Pricing Engine (LTL vs FTL)
+- **Volumetric Chargeable Weight Formulation**:
+  $$\text{Volumetric Weight (kg)} = \text{Volume (m}^3\text{)} \times 250\text{ kg/m}^3$$
+  $$\text{Chargeable Weight} = \max(\text{Actual Weight}, \text{Volumetric Weight})$$
+- **LTL Mode (Shared Cargo)**: Fair-share rate based on chargeable weight, distance, and a $25\%$ MSME pooling discount.
+- **FTL Mode (Dedicated Fleet)**: Flat dedicated vehicle rate based on vehicle segment with 0 intermediate stops.
+- **Itemized Breakdown**: Base fare, corridor distance cost, volumetric surcharge, fuel surcharge ($10\%$), GST tax ($5\%$), pooling discount, and net CO2 footprint avoided.
+
+### 6. 🎛️ Role-Isolated Dashboards
+- **Consumer Dashboard**: Active shipments table with live tracking, e-POD inspection with digital signature and photo, billing history, and instant freight booking modal.
+- **Vehicle Owner / Driver Dashboard**: Registered fleet management with real-time status toggles (`AVAILABLE`, `IN_TRANSIT`, `MAINTENANCE`), volumetric & weight capacity utilization gauges, turn-by-turn stop guidance with Dual-OTP actions, and payout analytics.
+
+### 7. 🛡️ Support & Dispute Resolution Module
+- **Ticketing Engine**: Create tickets categorized by `Delayed Shipment`, `Damaged Goods`, `Pricing Issue`, `Driver Misbehavior`, with order attachment and photo evidence.
+- **Live Conversational Chat**: Interactive split view with real-time message thread, sender role tags, and instant replies between customers and support staff.
 
 ---
 
-## 3. Single-Command Launch
+## 3. Quick Start & Execution
 
-- **Windows 1-Click**: Double click `start_all.bat`
-- **Command Line**:
-  ```bash
-  backend\venv\Scripts\python.exe run_all.py
-  ```
+### 1. Backend Server
+```bash
+cd backend
+..\.venv\Scripts\python.exe main.py
+# Or with uvicorn:
+..\.venv\Scripts\uvicorn.exe main:app --host 127.0.0.1 --port 8000 --reload
+```
 
-### Active Endpoints:
-- **Frontend App**: [http://localhost:5173](http://localhost:5173)
-- **FastAPI Swagger API Docs**: [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)
+### 2. Frontend Application
+```bash
+cd frontend
+npm run dev
+```
+
+### 3. Run Automated Test Suite
+```bash
+cd backend
+..\.venv\Scripts\python.exe test_suite.py
+```
+
+### 4. Interactive URLs:
+- **Frontend Web UI**: [http://localhost:5173](http://localhost:5173)
+- **FastAPI Swagger Interactive Docs**: [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)
 - **API Health Check**: [http://127.0.0.1:8000/](http://127.0.0.1:8000/)

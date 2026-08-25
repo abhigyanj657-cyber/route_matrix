@@ -11,14 +11,19 @@ FRONTEND_DIR = os.path.join(ROOT_DIR, "frontend")
 
 # Platform-specific executables
 if sys.platform == "win32":
-    PYTHON_EXE = os.path.join(BACKEND_DIR, "venv", "Scripts", "python.exe")
+    candidates = [
+        os.path.join(ROOT_DIR, ".venv", "Scripts", "python.exe"),
+        os.path.join(BACKEND_DIR, "venv", "Scripts", "python.exe"),
+    ]
+    PYTHON_EXE = next((p for p in candidates if os.path.exists(p)), sys.executable)
     NPM_CMD = "npm.cmd"
 else:
-    PYTHON_EXE = os.path.join(BACKEND_DIR, "venv", "bin", "python")
+    candidates = [
+        os.path.join(ROOT_DIR, ".venv", "bin", "python"),
+        os.path.join(BACKEND_DIR, "venv", "bin", "python"),
+    ]
+    PYTHON_EXE = next((p for p in candidates if os.path.exists(p)), sys.executable)
     NPM_CMD = "npm"
-
-if not os.path.exists(PYTHON_EXE):
-    PYTHON_EXE = sys.executable
 
 def main():
     print("=" * 72)

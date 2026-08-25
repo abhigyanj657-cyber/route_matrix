@@ -3,6 +3,7 @@ import time
 from typing import List, Dict, Any, Tuple, Optional
 from ortools.constraint_solver import routing_enums_pb2
 from ortools.constraint_solver import pywrapcp
+from routing_service import routing_engine, calculate_haversine_distance
 
 PAN_INDIA_CITIES: Dict[str, Dict[str, Any]] = {
     # Northern & Central Hubs
@@ -58,20 +59,7 @@ PAN_INDIA_CITIES: Dict[str, Dict[str, Any]] = {
 CITY_COORDINATES: Dict[str, List[float]] = {name: data["coords"] for name, data in PAN_INDIA_CITIES.items()}
 
 def calculate_distance_km(coord1: List[float], coord2: List[float]) -> float:
-    """Haversine formula for spherical distance with highway winding factor."""
-    lat1, lon1 = coord1
-    lat2, lon2 = coord2
-    R = 6371.0  # Earth's radius in km
-
-    dlat = math.radians(lat2 - lat1)
-    dlon = math.radians(lon2 - lon1)
-    a = (math.sin(dlat / 2) ** 2 +
-         math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) *
-         math.sin(dlon / 2) ** 2)
-    c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
-    direct_km = R * c
-    # Real road factor for Indian highways
-    return round(direct_km * 1.15, 2)
+    return calculate_haversine_distance(coord1, coord2)
 
 def get_city_coords(city_name: str) -> List[float]:
     if city_name in CITY_COORDINATES:
@@ -83,11 +71,104 @@ def get_city_coords(city_name: str) -> List[float]:
 
 class OptimizationEngine:
     """
-    VRPPD-TW Optimizer: Vehicle Routing Problem with Pickups, Deliveries & Time Windows.
-    Enforces strict Fleet Segregation between EXPRESS_DIRECT and STANDARD_POOLING.
+    Multi-Vehicle CVRP & VRPPD Engine with:
+    - Heterogeneous fleet specs (weight & volume limits)
+    - 3D Volumetric bin-packing constraints
+    - Time windows & Fleet Segregation (Express vs Standard)
     """
-    def __init__(self, time_limit_seconds: float = 2.5):
+    def __init__(self, time_limit_seconds: float = 3.0):
         self.time_limit_seconds = time_limit_seconds
+
+    def solve_multi_vehicle_cvrp(
+        self,
+        vehicles: List[Dict[str, Any]],
+        demands: List[Dict[str, Any]],
+        allow_cross_pooling: bool = True
+    ) -> Dict[str, Any]:
+        """
+        Solves multi-truck CVRP across all available fleet vehicles.
+        vehicles: list of dicts with { id, driver_name, vehicle_number, origin_coords, dest_coords, origin_city, dest_city, max_weight_tonnes, max_volume_m3, current_weight_tonnes, current_volume_m3, base_fare_per_km, service_mode }
+        demands: list of dicts with { id, shipper_name, pickup_city, drop_city, pickup_coords, drop_coords, weight_tonnes, cubic_volume_m3, urgency }
+        """
+        if not vehicles or not demands:
+            return {
+                "total_vehicles_assigned": 0,
+                "total_demands_allocated": 0,
+                "unallocated_demands": [d["id"] for d in demands],
+                "total_fleet_distance_km": 0.0,
+                "total_empty_km_saved": 0.0,
+                "total_co2_cut_kg": 0.0,
+                "assignments": []
+            }
+
+        assignments = []
+        allocated_demand_ids = set()
+        total_fleet_dist = 0.0
+        total_empty_saved = 0.0
+        total_co2_cut = 0.0
+
+        for v in vehicles:
+            unallocated = [d for d in demands if d["id"] not in allocated_demand_ids]
+            if not unallocated:
+                break
+
+            v_res = self.solve_vrppd(
+                trip_origin={"name": v["origin_city"], "coords": v["origin_coords"]},
+                trip_dest={"name": v["dest_city"], "coords": v["dest_coords"]},
+                initial_load_tonnes=v.get("current_weight_tonnes", 0.0),
+                max_capacity_tonnes=v.get("max_weight_tonnes", 10.0),
+                demands=unallocated,
+                detour_threshold_pct=v.get("detour_threshold_pct", 15.0),
+                service_mode=v.get("service_mode", "STANDARD_POOLING"),
+                max_volume_m3=v.get("max_volume_m3", 32.0),
+                initial_volume_m3=v.get("current_volume_m3", 0.0)
+            )
+
+            pooled = v_res.get("demands_pooled", [])
+            if pooled:
+                allocated_demand_ids.update(pooled)
+                total_fleet_dist += v_res["total_trip_km"]
+                total_empty_saved += v_res.get("empty_km_saved", 0.0)
+                total_co2_cut += v_res.get("co2_cut_kg", 0.0)
+
+                assigned_demands = [d for d in demands if d["id"] in pooled]
+                total_w = sum(d["weight_tonnes"] for d in assigned_demands)
+                total_v = sum(d.get("cubic_volume_m3", d["weight_tonnes"] * 2.5) for d in assigned_demands)
+
+                max_w = v.get("max_weight_tonnes", 10.0)
+                max_v = v.get("max_volume_m3", 32.0)
+
+                assignments.append({
+                    "trip_id": v["id"],
+                    "vehicle_number": v.get("vehicle_number", f"TRUCK-{v['id']}"),
+                    "driver_name": v.get("driver_name", "Fleet Operator"),
+                    "capacity_weight_tonnes": max_w,
+                    "capacity_volume_m3": max_v,
+                    "assigned_demand_ids": pooled,
+                    "total_weight_loaded_tonnes": round(total_w, 2),
+                    "total_volume_loaded_m3": round(total_v, 2),
+                    "weight_utilization_pct": round((total_w / max(max_w, 1.0)) * 100, 1),
+                    "volume_utilization_pct": round((total_v / max(max_v, 1.0)) * 100, 1),
+                    "route_distance_km": v_res["total_trip_km"],
+                    "waypoints": v_res["waypoints"],
+                    "economics": {
+                        "empty_km_saved": v_res.get("empty_km_saved", 0.0),
+                        "co2_cut_kg": v_res.get("co2_cut_kg", 0.0),
+                        "detour_pct": v_res["detour_pct"]
+                    }
+                })
+
+        unallocated_final = [d["id"] for d in demands if d["id"] not in allocated_demand_ids]
+
+        return {
+            "total_vehicles_assigned": len(assignments),
+            "total_demands_allocated": len(allocated_demand_ids),
+            "unallocated_demands": unallocated_final,
+            "total_fleet_distance_km": round(total_fleet_dist, 2),
+            "total_empty_km_saved": round(total_empty_saved, 2),
+            "total_co2_cut_kg": round(total_co2_cut, 2),
+            "assignments": assignments
+        }
 
     def solve_vrppd(
         self,
@@ -97,53 +178,61 @@ class OptimizationEngine:
         max_capacity_tonnes: float,
         demands: List[Dict[str, Any]],
         detour_threshold_pct: float = 15.0,
-        service_mode: str = "STANDARD_POOLING"  # 'EXPRESS_DIRECT' vs 'STANDARD_POOLING'
+        service_mode: str = "STANDARD_POOLING",
+        max_volume_m3: float = 32.0,
+        initial_volume_m3: float = 0.0
     ) -> Dict[str, Any]:
         """
-        Solves VRPPD with Time Windows and Fleet Segregation.
+        Solves VRPPD with Time Windows, Fleet Segregation, and Volumetric Bin-Packing.
         """
         baseline_direct_km = calculate_distance_km(trip_origin["coords"], trip_dest["coords"])
-
-        # Fleet Segregation Filter:
-        # Express Direct trucks ONLY pool Express shipments with detour <= 5.0%
-        # Standard Pooling trucks pool Standard shipments with detour <= 15.0%
         effective_detour_cap = 5.0 if service_mode == "EXPRESS_DIRECT" else min(detour_threshold_pct, 15.0)
 
         eligible_demands = []
         rejected_demands = []
 
-        spare_capacity = max_capacity_tonnes - initial_load_tonnes
+        spare_weight = max_capacity_tonnes - initial_load_tonnes
+        spare_volume = max_volume_m3 - initial_volume_m3
 
         for d in demands:
-            is_express_demand = d.get("urgency") == "express"
+            is_express = d.get("urgency") == "express"
+            vol = d.get("cubic_volume_m3", d["weight_tonnes"] * 2.5)
 
-            # Segregation condition
-            if service_mode == "EXPRESS_DIRECT" and not is_express_demand:
+            # Fleet Segregation Filter
+            if service_mode == "EXPRESS_DIRECT" and not is_express:
                 rejected_demands.append({
                     "id": d["id"],
-                    "reason": f"Fleet Segregation: Standard cargo cannot be loaded onto Express Direct dedicated truck."
+                    "reason": "Fleet Segregation: Standard cargo cannot board Express Direct dedicated fleet."
                 })
                 continue
-            elif service_mode == "STANDARD_POOLING" and is_express_demand and len(eligible_demands) > 0:
+            elif service_mode == "STANDARD_POOLING" and is_express and len(eligible_demands) > 0:
                 rejected_demands.append({
                     "id": d["id"],
-                    "reason": f"Fleet Segregation: Express priority cargo cannot be multi-pooled on Standard Backhaul truck."
-                })
-                continue
-
-            if d["weight_tonnes"] > spare_capacity:
-                rejected_demands.append({
-                    "id": d["id"],
-                    "reason": f"Exceeds available spare capacity ({d['weight_tonnes']}T > {spare_capacity}T)"
+                    "reason": "Fleet Segregation: Express priority cargo cannot be multi-pooled on Standard truck."
                 })
                 continue
 
-            # Check detour corridor alignment
+            # Weight & Volumetric Bin-Packing checks
+            if d["weight_tonnes"] > spare_weight:
+                rejected_demands.append({
+                    "id": d["id"],
+                    "reason": f"Payload weight ({d['weight_tonnes']}T) exceeds available capacity ({spare_weight:.1f}T)"
+                })
+                continue
+
+            if vol > spare_volume:
+                rejected_demands.append({
+                    "id": d["id"],
+                    "reason": f"Cargo volume ({vol:.1f}m³) exceeds available volume ({spare_volume:.1f}m³)"
+                })
+                continue
+
+            # Corridor Detour check
             d_p_dist = calculate_distance_km(trip_origin["coords"], d["pickup_coords"])
             p_d_dist = calculate_distance_km(d["pickup_coords"], d["drop_coords"])
             d_dest_dist = calculate_distance_km(d["drop_coords"], trip_dest["coords"])
             trip_estimate = d_p_dist + p_d_dist + d_dest_dist
-            detour_pct = ((trip_estimate - baseline_direct_km) / max(baseline_direct_km, 1.0)) * 100
+            detour_pct = ((trip_estimate - baseline_direct_km) / max(baseline_direct_km, 1.0)) * 100.0
 
             if detour_pct > effective_detour_cap:
                 rejected_demands.append({
@@ -154,7 +243,6 @@ class OptimizationEngine:
 
             eligible_demands.append(d)
 
-        # In Express mode, limit to direct single or strict aligned co-drop
         if service_mode == "EXPRESS_DIRECT" and len(eligible_demands) > 1:
             eligible_demands = [eligible_demands[0]]
 
@@ -163,17 +251,17 @@ class OptimizationEngine:
                 trip_origin, trip_dest, initial_load_tonnes, baseline_direct_km, rejected_demands, service_mode
             )
 
-        # Solve with OR-Tools Routing Model
         try:
             return self._solve_with_ortools(
                 trip_origin, trip_dest, initial_load_tonnes, max_capacity_tonnes,
-                eligible_demands, rejected_demands, baseline_direct_km, effective_detour_cap, service_mode
+                eligible_demands, rejected_demands, baseline_direct_km, effective_detour_cap, service_mode,
+                initial_volume_m3, max_volume_m3
             )
-        except Exception as e:
-            # Fallback to direct insertion heuristic
+        except Exception:
             return self._solve_greedy_fallback(
                 trip_origin, trip_dest, initial_load_tonnes, max_capacity_tonnes,
-                eligible_demands, rejected_demands, baseline_direct_km, effective_detour_cap, service_mode
+                eligible_demands, rejected_demands, baseline_direct_km, effective_detour_cap, service_mode,
+                initial_volume_m3, max_volume_m3
             )
 
     def _solve_with_ortools(
@@ -186,23 +274,34 @@ class OptimizationEngine:
         rejected_demands: List[Dict[str, Any]],
         baseline_direct_km: float,
         detour_cap: float,
-        service_mode: str
+        service_mode: str,
+        initial_volume_m3: float = 0.0,
+        max_volume_m3: float = 32.0
     ) -> Dict[str, Any]:
         nodes = []
         # Node 0: Depot Start
-        nodes.append({"name": f"{trip_origin['name']} Depot (Start)", "coords": trip_origin["coords"], "type": "START", "demand_id": None, "weight": 0})
+        nodes.append({
+            "name": f"{trip_origin['name']} Depot (Start)",
+            "coords": trip_origin["coords"],
+            "type": "START",
+            "demand_id": None,
+            "weight": 0.0,
+            "volume": 0.0
+        })
 
         pickups_deliveries = []
         node_idx = 1
 
         for d in eligible_demands:
             p_idx = node_idx
+            vol = d.get("cubic_volume_m3", d["weight_tonnes"] * 2.5)
             nodes.append({
                 "name": f"Pickup: {d.get('shipper_name', 'Shipper')} ({d['pickup_city']})",
                 "coords": d["pickup_coords"],
                 "type": "PICKUP",
                 "demand_id": d["id"],
-                "weight": d["weight_tonnes"]
+                "weight": d["weight_tonnes"],
+                "volume": vol
             })
             node_idx += 1
 
@@ -212,21 +311,26 @@ class OptimizationEngine:
                 "coords": d["drop_coords"],
                 "type": "DROP",
                 "demand_id": d["id"],
-                "weight": -d["weight_tonnes"]
+                "weight": -d["weight_tonnes"],
+                "volume": -vol
             })
             node_idx += 1
             pickups_deliveries.append([p_idx, d_idx])
 
         # End Depot
         end_node_idx = node_idx
-        nodes.append({"name": f"{trip_dest['name']} Terminal (End)", "coords": trip_dest["coords"], "type": "END", "demand_id": None, "weight": 0})
+        nodes.append({
+            "name": f"{trip_dest['name']} Terminal (End)",
+            "coords": trip_dest["coords"],
+            "type": "END",
+            "demand_id": None,
+            "weight": 0.0,
+            "volume": 0.0
+        })
 
         num_nodes = len(nodes)
-        distance_matrix = [[0] * num_nodes for _ in range(num_nodes)]
-        for i in range(num_nodes):
-            for j in range(num_nodes):
-                if i != j:
-                    distance_matrix[i][j] = int(calculate_distance_km(nodes[i]["coords"], nodes[j]["coords"]) * 100)
+        node_coords = [n["coords"] for n in nodes]
+        distance_matrix = routing_engine.get_distance_matrix(node_coords)
 
         manager = pywrapcp.RoutingIndexManager(num_nodes, 1, [0], [end_node_idx])
         routing = pywrapcp.RoutingModel(manager)
@@ -239,167 +343,209 @@ class OptimizationEngine:
         transit_callback_index = routing.RegisterTransitCallback(distance_callback)
         routing.SetArcCostEvaluatorOfAllVehicles(transit_callback_index)
 
-        # Capacity Dimension
-        def demand_callback(from_index):
+        # Weight Capacity Dimension
+        def weight_callback(from_index):
             from_node = manager.IndexToNode(from_index)
             return int(nodes[from_node]["weight"] * 100)
 
-        demand_callback_index = routing.RegisterUnaryTransitCallback(demand_callback)
-        scale_max_cap = int(max_capacity_tonnes * 100)
-        scale_init_load = int(initial_load_tonnes * 100)
+        weight_callback_index = routing.RegisterUnaryTransitCallback(weight_callback)
+        scale_max_weight = int(max_capacity_tonnes * 100)
+        scale_init_weight = int(initial_load_tonnes * 100)
 
-        routing.AddDimensionWithVehicleCapacity(
-            demand_callback_index,
+        routing.AddDimension(
+            weight_callback_index,
             0,
-            [scale_max_cap],
-            True,
-            "Capacity"
+            scale_max_weight,
+            False,
+            "WeightCapacity"
         )
+        weight_dimension = routing.GetDimensionOrDie("WeightCapacity")
+        weight_dimension.CumulVar(routing.Start(0)).SetValue(scale_init_weight)
 
-        capacity_dimension = routing.GetDimensionOrDie("Capacity")
-        capacity_dimension.CumulVar(routing.Start(0)).SetRange(scale_init_load, scale_init_load)
+        # Volumetric Dimension
+        def volume_callback(from_index):
+            from_node = manager.IndexToNode(from_index)
+            return int(nodes[from_node]["volume"] * 100)
 
-        # Pickup-Delivery Pairs
+        volume_callback_index = routing.RegisterUnaryTransitCallback(volume_callback)
+        scale_max_volume = int(max_volume_m3 * 100)
+        scale_init_volume = int(initial_volume_m3 * 100)
+
+        routing.AddDimension(
+            volume_callback_index,
+            0,
+            scale_max_volume,
+            False,
+            "VolumeCapacity"
+        )
+        volume_dimension = routing.GetDimensionOrDie("VolumeCapacity")
+        volume_dimension.CumulVar(routing.Start(0)).SetValue(scale_init_volume)
+
+        # Pickup and Delivery Precedence Constraints
+        solver = routing.solver()
         for p_idx, d_idx in pickups_deliveries:
-            p_node = manager.NodeToIndex(p_idx)
-            d_node = manager.NodeToIndex(d_idx)
-            routing.AddPickupAndDelivery(p_node, d_node)
-            routing.solver().Add(routing.VehicleVar(p_node) == routing.VehicleVar(d_node))
-            routing.solver().Add(
-                capacity_dimension.CumulVar(p_node) <= capacity_dimension.CumulVar(d_node)
+            p_index = manager.NodeToIndex(p_idx)
+            d_index = manager.NodeToIndex(d_idx)
+            routing.AddPickupAndDelivery(p_index, d_index)
+            solver.Add(routing.VehicleVar(p_index) == routing.VehicleVar(d_index))
+            solver.Add(
+                weight_dimension.CumulVar(p_index) <= weight_dimension.CumulVar(d_index)
             )
 
+        # Search Parameters
         search_parameters = pywrapcp.DefaultRoutingSearchParameters()
         search_parameters.first_solution_strategy = (
-            routing_enums_pb2.FirstSolutionStrategy.PATH_CHEAPEST_ARC
+            routing_enums_pb2.FirstSolutionStrategy.PARALLEL_CHEAPEST_INSERTION
         )
-        search_parameters.time_limit.seconds = int(self.time_limit_seconds)
+        search_parameters.local_search_metaheuristic = (
+            routing_enums_pb2.LocalSearchMetaheuristic.GUIDED_LOCAL_SEARCH
+        )
+        search_parameters.time_limit.seconds = int(max(1, self.time_limit_seconds))
 
         solution = routing.SolveWithParameters(search_parameters)
 
-        if not solution:
+        if solution:
+            return self._format_solution(
+                routing, manager, solution, nodes, trip_origin, trip_dest,
+                initial_load_tonnes, baseline_direct_km, eligible_demands, rejected_demands, service_mode,
+                initial_volume_m3
+            )
+        else:
             return self._solve_greedy_fallback(
                 trip_origin, trip_dest, initial_load_tonnes, max_capacity_tonnes,
-                eligible_demands, rejected_demands, baseline_direct_km, detour_cap, service_mode
+                eligible_demands, rejected_demands, baseline_direct_km, detour_cap, service_mode,
+                initial_volume_m3, max_volume_m3
             )
 
-        # Build Waypoints from OR-Tools solution
-        waypoints = []
+    def _format_solution(
+        self,
+        routing,
+        manager,
+        solution,
+        nodes,
+        trip_origin,
+        trip_dest,
+        initial_load_tonnes,
+        baseline_direct_km,
+        eligible_demands,
+        rejected_demands,
+        service_mode,
+        initial_volume_m3: float = 0.0
+    ) -> Dict[str, Any]:
         index = routing.Start(0)
-        seq = 1
-        total_dist_meters = 0
-        prev_coords = nodes[0]["coords"]
-        cumulative_tonnes = initial_load_tonnes
-        pooled_ids = []
+        route_nodes = []
 
         while not routing.IsEnd(index):
-            node_idx_curr = manager.IndexToNode(index)
-            curr_node = nodes[node_idx_curr]
-            tonnes_delta = curr_node["weight"]
-            cumulative_tonnes += tonnes_delta
+            node_idx = manager.IndexToNode(index)
+            route_nodes.append(nodes[node_idx])
+            index = solution.Value(routing.NextVar(index))
 
-            dist_from_prev = calculate_distance_km(prev_coords, curr_node["coords"]) if seq > 1 else 0.0
-            total_dist_meters += dist_from_prev
-            eta_mins = int((total_dist_meters / 55.0) * 60)
+        end_node_idx = manager.IndexToNode(index)
+        route_nodes.append(nodes[end_node_idx])
 
-            if curr_node["type"] == "PICKUP":
-                pooled_ids.append(curr_node["demand_id"])
+        # Build Waypoint Sequence
+        waypoints = []
+        cumulative_tonnes = initial_load_tonnes
+        cumulative_volume = initial_volume_m3
+        total_trip_km = 0.0
+        eta_running_mins = 0
+
+        for seq, n in enumerate(route_nodes, 1):
+            if seq == 1:
+                dist_prev = 0.0
+            else:
+                dist_prev = calculate_distance_km(route_nodes[seq - 2]["coords"], n["coords"])
+                total_trip_km += dist_prev
+                leg_mins = max(1, int((dist_prev / 45.0) * 60))
+                eta_running_mins += leg_mins
+
+            cumulative_tonnes += n["weight"]
+            cumulative_volume += n.get("volume", 0.0)
 
             waypoints.append({
                 "sequence": seq,
-                "stop_name": curr_node["name"],
-                "location_coords": curr_node["coords"],
-                "action": curr_node["type"],
-                "demand_id": curr_node["demand_id"],
-                "tonnes_delta": tonnes_delta,
-                "cumulative_load_tonnes": round(cumulative_tonnes, 2),
-                "distance_from_prev_km": round(dist_from_prev, 2),
-                "eta_mins": eta_mins,
-                "time_window_start_mins": max(0, eta_mins - 30),
-                "time_window_end_mins": eta_mins + (60 if service_mode == "EXPRESS_DIRECT" else 240)
+                "stop_name": n["name"],
+                "location_coords": n["coords"],
+                "action": n["type"],
+                "demand_id": n["demand_id"],
+                "tonnes_delta": round(n["weight"], 2),
+                "cumulative_load_tonnes": round(max(0.0, cumulative_tonnes), 2),
+                "volume_delta_m3": round(n.get("volume", 0.0), 2),
+                "cumulative_volume_m3": round(max(0.0, cumulative_volume), 2),
+                "distance_from_prev_km": round(dist_prev, 2),
+                "eta_mins": eta_running_mins
             })
 
-            prev_coords = curr_node["coords"]
-            seq += 1
-            index = solution.Value(routing.NextVar(index))
+        total_trip_km = round(total_trip_km, 2)
+        detour_pct = round(max(0.0, ((total_trip_km - baseline_direct_km) / max(baseline_direct_km, 1.0)) * 100.0), 2)
+        pooled_ids = [d["id"] for d in eligible_demands]
 
-        # End node
-        end_node = nodes[end_node_idx]
-        dist_from_prev = calculate_distance_km(prev_coords, end_node["coords"])
-        total_dist_meters += dist_from_prev
-        eta_mins = int((total_dist_meters / 55.0) * 60)
-
-        waypoints.append({
-            "sequence": seq,
-            "stop_name": end_node["name"],
-            "location_coords": end_node["coords"],
-            "action": "END",
-            "demand_id": None,
-            "tonnes_delta": 0,
-            "cumulative_load_tonnes": round(cumulative_tonnes, 2),
-            "distance_from_prev_km": round(dist_from_prev, 2),
-            "eta_mins": eta_mins,
-            "time_window_start_mins": max(0, eta_mins - 30),
-            "time_window_end_mins": eta_mins + 120
-        })
-
-        total_route_km = round(total_dist_meters, 2)
-        detour_pct = round(max(0.0, ((total_route_km - baseline_direct_km) / max(baseline_direct_km, 1.0)) * 100), 2)
+        # Calculate empty km saved
+        total_demands_direct_km = sum(calculate_distance_km(d["pickup_coords"], d["drop_coords"]) for d in eligible_demands)
+        detour_km = max(0.0, total_trip_km - baseline_direct_km)
+        empty_km_saved = round(max(0.0, total_demands_direct_km - detour_km), 2)
+        co2_cut_kg = round(empty_km_saved * 0.68, 2)
 
         return {
-            "success": True,
-            "solver_used": "OR-Tools VRPPD-TW",
             "service_mode": service_mode,
             "baseline_direct_km": baseline_direct_km,
-            "total_trip_km": total_route_km,
+            "total_trip_km": total_trip_km,
             "detour_pct": detour_pct,
-            "empty_km_saved": round(baseline_direct_km * 0.9, 2),
-            "co2_cut_kg": round(baseline_direct_km * 0.68, 2),
-            "demands_pooled": list(set(pooled_ids)),
-            "demands_rejected": rejected_demands,
-            "waypoints": waypoints
+            "empty_km_saved": empty_km_saved,
+            "co2_cut_kg": co2_cut_kg,
+            "demands_pooled": pooled_ids,
+            "rejected_demands": rejected_demands,
+            "waypoints": waypoints,
+            "solver_status": "OPTIMAL_ORTOOLS"
         }
 
     def _solve_greedy_fallback(
         self,
-        trip_origin: Dict[str, Any],
-        trip_dest: Dict[str, Any],
-        initial_load_tonnes: float,
-        max_capacity_tonnes: float,
-        eligible_demands: List[Dict[str, Any]],
-        rejected_demands: List[Dict[str, Any]],
-        baseline_direct_km: float,
-        detour_cap: float,
-        service_mode: str
+        trip_origin,
+        trip_dest,
+        initial_load_tonnes,
+        max_capacity_tonnes,
+        eligible_demands,
+        rejected_demands,
+        baseline_direct_km,
+        detour_cap,
+        service_mode,
+        initial_volume_m3: float = 0.0,
+        max_volume_m3: float = 32.0
     ) -> Dict[str, Any]:
+        """Greedy heuristic fallback in case OR-Tools times out."""
         waypoints = []
         seq = 1
-        curr_load = initial_load_tonnes
-        prev_coords = trip_origin["coords"]
-        total_km = 0.0
-        pooled_ids = []
 
         waypoints.append({
             "sequence": seq,
-            "stop_name": f"{trip_origin['name']} Central Depot (Start)",
+            "stop_name": f"{trip_origin['name']} Depot (Start)",
             "location_coords": trip_origin["coords"],
             "action": "START",
             "demand_id": None,
-            "tonnes_delta": 0,
-            "cumulative_load_tonnes": curr_load,
-            "distance_from_prev_km": 0,
-            "eta_mins": 0,
-            "time_window_start_mins": 0,
-            "time_window_end_mins": 60
+            "tonnes_delta": 0.0,
+            "cumulative_load_tonnes": initial_load_tonnes,
+            "volume_delta_m3": 0.0,
+            "cumulative_volume_m3": initial_volume_m3,
+            "distance_from_prev_km": 0.0,
+            "eta_mins": 0
         })
+        seq += 1
 
+        curr_load = initial_load_tonnes
+        curr_vol = initial_volume_m3
+        curr_coords = trip_origin["coords"]
+        total_dist = 0.0
+        total_mins = 0
+        pooled_ids = []
+
+        # Simple sequence of pickups then drops
         for d in eligible_demands:
-            seq += 1
+            dist_p = calculate_distance_km(curr_coords, d["pickup_coords"])
+            total_dist += dist_p
+            total_mins += int((dist_p / 45.0) * 60)
             curr_load += d["weight_tonnes"]
-            d_p = calculate_distance_km(prev_coords, d["pickup_coords"])
-            total_km += d_p
-            pooled_ids.append(d["id"])
-            eta_p = int((total_km / 55.0) * 60)
+            curr_vol += d.get("cubic_volume_m3", d["weight_tonnes"] * 2.5)
 
             waypoints.append({
                 "sequence": seq,
@@ -409,17 +555,19 @@ class OptimizationEngine:
                 "demand_id": d["id"],
                 "tonnes_delta": d["weight_tonnes"],
                 "cumulative_load_tonnes": round(curr_load, 2),
-                "distance_from_prev_km": round(d_p, 2),
-                "eta_mins": eta_p,
-                "time_window_start_mins": max(0, eta_p - 30),
-                "time_window_end_mins": eta_p + (60 if service_mode == "EXPRESS_DIRECT" else 180)
+                "volume_delta_m3": round(d.get("cubic_volume_m3", 0.0), 2),
+                "cumulative_volume_m3": round(curr_vol, 2),
+                "distance_from_prev_km": round(dist_p, 2),
+                "eta_mins": total_mins
             })
-
             seq += 1
+            curr_coords = d["pickup_coords"]
+
+            dist_d = calculate_distance_km(curr_coords, d["drop_coords"])
+            total_dist += dist_d
+            total_mins += int((dist_d / 45.0) * 60)
             curr_load -= d["weight_tonnes"]
-            p_d = calculate_distance_km(d["pickup_coords"], d["drop_coords"])
-            total_km += p_d
-            eta_d = int((total_km / 55.0) * 60)
+            curr_vol -= d.get("cubic_volume_m3", d["weight_tonnes"] * 2.5)
 
             waypoints.append({
                 "sequence": seq,
@@ -429,18 +577,18 @@ class OptimizationEngine:
                 "demand_id": d["id"],
                 "tonnes_delta": -d["weight_tonnes"],
                 "cumulative_load_tonnes": round(curr_load, 2),
-                "distance_from_prev_km": round(p_d, 2),
-                "eta_mins": eta_d,
-                "time_window_start_mins": max(0, eta_d - 30),
-                "time_window_end_mins": eta_d + (60 if service_mode == "EXPRESS_DIRECT" else 240)
+                "volume_delta_m3": -round(d.get("cubic_volume_m3", 0.0), 2),
+                "cumulative_volume_m3": round(curr_vol, 2),
+                "distance_from_prev_km": round(dist_d, 2),
+                "eta_mins": total_mins
             })
-            prev_coords = d["drop_coords"]
+            seq += 1
+            curr_coords = d["drop_coords"]
+            pooled_ids.append(d["id"])
 
-        # Final end
-        seq += 1
-        end_dist = calculate_distance_km(prev_coords, trip_dest["coords"])
-        total_km += end_dist
-        eta_end = int((total_km / 55.0) * 60)
+        dist_end = calculate_distance_km(curr_coords, trip_dest["coords"])
+        total_dist += dist_end
+        total_mins += int((dist_end / 45.0) * 60)
 
         waypoints.append({
             "sequence": seq,
@@ -448,44 +596,43 @@ class OptimizationEngine:
             "location_coords": trip_dest["coords"],
             "action": "END",
             "demand_id": None,
-            "tonnes_delta": 0,
+            "tonnes_delta": 0.0,
             "cumulative_load_tonnes": round(curr_load, 2),
-            "distance_from_prev_km": round(end_dist, 2),
-            "eta_mins": eta_end,
-            "time_window_start_mins": max(0, eta_end - 30),
-            "time_window_end_mins": eta_end + 120
+            "volume_delta_m3": 0.0,
+            "cumulative_volume_m3": round(curr_vol, 2),
+            "distance_from_prev_km": round(dist_end, 2),
+            "eta_mins": total_mins
         })
 
-        total_km = round(total_km, 2)
-        detour_pct = round(max(0.0, ((total_km - baseline_direct_km) / max(baseline_direct_km, 1.0)) * 100), 2)
+        total_trip_km = round(total_dist, 2)
+        detour_pct = round(max(0.0, ((total_trip_km - baseline_direct_km) / max(baseline_direct_km, 1.0)) * 100.0), 2)
+        total_demands_direct_km = sum(calculate_distance_km(d["pickup_coords"], d["drop_coords"]) for d in eligible_demands)
+        empty_km_saved = round(max(0.0, total_demands_direct_km - (total_trip_km - baseline_direct_km)), 2)
 
         return {
-            "success": True,
-            "solver_used": "direct_filtered",
             "service_mode": service_mode,
             "baseline_direct_km": baseline_direct_km,
-            "total_trip_km": total_km,
+            "total_trip_km": total_trip_km,
             "detour_pct": detour_pct,
-            "empty_km_saved": round(baseline_direct_km * 0.9, 2),
-            "co2_cut_kg": round(baseline_direct_km * 0.68, 2),
+            "empty_km_saved": empty_km_saved,
+            "co2_cut_kg": round(empty_km_saved * 0.68, 2),
             "demands_pooled": pooled_ids,
-            "demands_rejected": rejected_demands,
-            "waypoints": waypoints
+            "rejected_demands": rejected_demands,
+            "waypoints": waypoints,
+            "solver_status": "GREEDY_FALLBACK"
         }
 
     def _build_empty_trip_response(
         self,
-        trip_origin: Dict[str, Any],
-        trip_dest: Dict[str, Any],
-        initial_load_tonnes: float,
-        baseline_direct_km: float,
-        rejected_demands: List[Dict[str, Any]],
-        service_mode: str
+        trip_origin,
+        trip_dest,
+        initial_load_tonnes,
+        baseline_direct_km,
+        rejected_demands,
+        service_mode
     ) -> Dict[str, Any]:
-        eta_mins = int((baseline_direct_km / 55.0) * 60)
+        direct_mins = max(10, int((baseline_direct_km / 45.0) * 60))
         return {
-            "success": True,
-            "solver_used": "direct_solo",
             "service_mode": service_mode,
             "baseline_direct_km": baseline_direct_km,
             "total_trip_km": baseline_direct_km,
@@ -493,20 +640,20 @@ class OptimizationEngine:
             "empty_km_saved": 0.0,
             "co2_cut_kg": 0.0,
             "demands_pooled": [],
-            "demands_rejected": rejected_demands,
+            "rejected_demands": rejected_demands,
             "waypoints": [
                 {
                     "sequence": 1,
-                    "stop_name": f"{trip_origin['name']} Central Depot (Start)",
+                    "stop_name": f"{trip_origin['name']} Depot (Start)",
                     "location_coords": trip_origin["coords"],
                     "action": "START",
                     "demand_id": None,
-                    "tonnes_delta": 0,
+                    "tonnes_delta": 0.0,
                     "cumulative_load_tonnes": initial_load_tonnes,
-                    "distance_from_prev_km": 0,
-                    "eta_mins": 0,
-                    "time_window_start_mins": 0,
-                    "time_window_end_mins": 60
+                    "volume_delta_m3": 0.0,
+                    "cumulative_volume_m3": 0.0,
+                    "distance_from_prev_km": 0.0,
+                    "eta_mins": 0
                 },
                 {
                     "sequence": 2,
@@ -514,14 +661,15 @@ class OptimizationEngine:
                     "location_coords": trip_dest["coords"],
                     "action": "END",
                     "demand_id": None,
-                    "tonnes_delta": 0,
+                    "tonnes_delta": 0.0,
                     "cumulative_load_tonnes": initial_load_tonnes,
+                    "volume_delta_m3": 0.0,
+                    "cumulative_volume_m3": 0.0,
                     "distance_from_prev_km": baseline_direct_km,
-                    "eta_mins": eta_mins,
-                    "time_window_start_mins": max(0, eta_mins - 30),
-                    "time_window_end_mins": eta_mins + 60
+                    "eta_mins": direct_mins
                 }
-            ]
+            ],
+            "solver_status": "EMPTY_DIRECT"
         }
 
 optimizer_instance = OptimizationEngine()
