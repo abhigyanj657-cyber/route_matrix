@@ -1,13 +1,15 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Truck, Box, RefreshCw, LayoutDashboard, Sparkles, Languages, Globe, Check } from 'lucide-react';
+import { Truck, Box, RefreshCw, LayoutDashboard, Sparkles, Languages, Globe, Check, Mic } from 'lucide-react';
 import { useSaathiStore } from '../store/useSaathiStore';
 import { useLanguageStore, INDIAN_LANGUAGES } from '../store/languageStore';
+import { PitchAssistantModal } from './PitchAssistantModal';
 
 export const Header: React.FC = () => {
   const { activeRole, setActiveRole, resetScenario, isLoading, isOptimizing } = useSaathiStore();
   const { currentLanguage, setLanguage, isBilingualMode, toggleBilingualMode, t, bilingual } = useLanguageStore();
 
   const [langDropdownOpen, setLangDropdownOpen] = useState(false);
+  const [pitchModalOpen, setPitchModalOpen] = useState(false);
   const langRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -18,6 +20,22 @@ export const Header: React.FC = () => {
     }
     document.addEventListener('mousedown', handleClickOutside);
     return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
+
+  // Global Shift + P keyboard shortcut listener for SIH Pitch Mode
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.shiftKey && (e.key === 'P' || e.key === 'p')) {
+        // Prevent default only if not typing in an input/textarea
+        const tag = (e.target as HTMLElement)?.tagName?.toLowerCase();
+        if (tag !== 'input' && tag !== 'textarea') {
+          e.preventDefault();
+          setPitchModalOpen(prev => !prev);
+        }
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
   const selectedLangObj = INDIAN_LANGUAGES.find(l => l.code === currentLanguage) || INDIAN_LANGUAGES[0];
@@ -165,6 +183,20 @@ export const Header: React.FC = () => {
               )}
             </div>
 
+            {/* SIH Pitch Mode Presentation Assistant Button */}
+            <button
+              onClick={() => setPitchModalOpen(true)}
+              className="relative group flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-gradient-to-r from-emerald-600 via-teal-600 to-cyan-600 text-white shadow-lg shadow-emerald-500/25 hover:shadow-emerald-500/40 hover:scale-[1.02] active:scale-[0.98] transition-all border border-emerald-400/40"
+              title="Open SIH Pitch & Demo Assistant (Shortcut: Shift + P)"
+            >
+              <span className="absolute -top-1 -right-1 flex h-2.5 w-2.5">
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+                <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-500"></span>
+              </span>
+              <Mic className="w-3.5 h-3.5 animate-pulse text-white" />
+              <span className="tracking-wide">🎤 SIH Pitch Mode</span>
+            </button>
+
             {/* Reset Demo Seed Button */}
             <button
               onClick={() => resetScenario()}
@@ -178,6 +210,12 @@ export const Header: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* Dedicated SIH Pitch & Presentation Assistant Modal */}
+      <PitchAssistantModal
+        isOpen={pitchModalOpen}
+        onClose={() => setPitchModalOpen(false)}
+      />
     </header>
   );
 };
